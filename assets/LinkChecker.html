@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>E列のリンク確認</title>
+  <style>
+    body { font: 15px/1.55 system-ui, sans-serif; margin: 24px; color: #172235; }
+    label, textarea, input { display: block; }
+    textarea, input { box-sizing: border-box; width: 100%; padding: 8px; }
+    button { margin-top: 12px; padding: 8px 18px; cursor: pointer; }
+    #progress { min-height: 1.6em; }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { text-align: left; vertical-align: top; padding: 6px 10px; border-bottom: 1px solid #dce1e8; }
+    th:first-child, td:first-child, td:nth-child(2) { white-space: nowrap; }
+    td:last-child { overflow-wrap: anywhere; }
+    [data-status="found"] { color: #176444; }
+    [data-status="missing"] { color: #a31f28; }
+  </style>
+</head>
+<body>
+  <div id="manual" hidden>
+    <label for="urls">E2から下のセルをコピーして貼り付け</label>
+    <textarea id="urls" rows="5" spellcheck="false"></textarea>
+  </div>
+  <label for="token">Microsoft Graph アクセストークン（OneDrive確認用）</label>
+  <input id="token" type="password" autocomplete="off" spellcheck="false">
+  <small>未入力の場合はGitHubのみ確認します。</small>
+  <div><button id="start" type="button">リンクを確認</button></div>
+  <p id="progress" role="status"></p>
+  <table id="results" hidden>
+    <thead><tr><th scope="col">セル</th><th scope="col">結果</th><th scope="col">詳細</th><th scope="col">URL</th></tr></thead>
+    <tbody></tbody>
+  </table>
+  <script>
+    const sheet = globalThis.google?.script?.run;
+    const results = document.getElementById('results');
+    const resultRows = results.tBodies[0];
+    const tokenInput = document.getElementById('token');
+    const startButton = document.getElementById('start');
+    const progress = document.getElementById('progress');
+    document.getElementById('manual').hidden = Boolean(sheet);
+
+    const labels = {found: '存在確認済み', missing: 'リンク切れ', unknown: '確認できない'};
+    const unknown = detail => ({status: 'unknown', detail});
+
+    function getLinks() {
+      if (sheet) {
+        return new Promise((resolve, reject) => {
+          sheet.withSuccessHandler(resolve).withFailureHandler(reject).getColumnELinks();
+        });
+      }
+      return document.getElementById('urls').value.split(/\r?\n/).flatMap((line, index) =>
+        (line.match(/https?:\/\/[^\s]+/gi) ?? []).map(url => ({row: index + 2, url}))
+      );
+    }
+
+    async function getJson(url, headers = {}) {
+      const response = await fetch(url, {
+        headers,
+        redirect: 'error',
+        signal: AbortSignal.timeout(15000)
+      });
+      if (!response.ok) {
+        const data = response.status === 401 && headers.Authorization
+          ? await response.json().catch(() => null)
+          : null;
+        return {code: response.status, error: data?.error};
+      }
+      return {code: response.status, data: await response.json()};
+    }
+
+    async function checkGitHub(url, trees) {
+      const [, owner, repo, mode, ref, ...pathParts] = url.pathname.split('/');
+      if (mode !== 'blob' || !owner || !repo || !ref || !pathParts.join('/')) {
+        return unknown('GitHubのファイルURL（blob）に対応しています');
+      }
+      const endpoint = `https://api.github.com/repos/${owner}/${repo}/git/trees/${ref}?recursive=1`;
+      if (!trees.has(endpoint)) {
+        trees.set(endpoint, getJson(endpoint).then(({code, data}) => ({
+          code,
+          truncated: data?.truncated,
+          paths: Array.isArray(data?.tree)
+            ? new Set(data.tree.filter(entry => entry.type === 'blob').map(entry => entry.path))
+            : null
+        })));
+      }
+      const tree = await trees.get(endpoint);
+      if (!tree.paths) return unknown(`GitHubの一覧取得に失敗（HTTP ${tree.code}）`);
+      if (tree.paths.has(pathParts.map(decodeURIComponent).join('/'))) {
+        return {status: 'found', detail: 'GitHubのファイル一覧で一致'};
+      }
+      return tree.truncated
+        ? unknown('GitHubのファイル一覧が途中で打ち切られました')
+        : {status: 'missing', detail: 'GitHubのファイル一覧に該当パスなし'};
+    }
+
+    function oneDriveEndpoint(url) {
+      if (url.hostname === '1drv.ms') {
+        url.hash = '';
+        const bytes = new TextEncoder().encode(url.href);
+        const encoded = btoa(String.fromCharCode(...bytes))
+          .replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_');
+        return `/shares/u!${encoded}/driveItem`;
+      }
+      const path = url.searchParams.get('id') ?? '';
+      const item = path.match(/^\/personal\/([0-9a-f]{16})\/(.+)$/i);
+      if (!item) return null;
+      const segments = item[2].split('/');
+      if (segments.some(segment => !segment || segment === '.' || segment === '..')) return null;
+      return `/drives/${item[1].toUpperCase()}/root:/${segments.map(encodeURIComponent).join('/')}:`;
+    }
+
+    async function checkOneDrive(url, token) {
+      if (!token) return unknown('Microsoft Graphのアクセストークンが未入力');
+      const endpoint = oneDriveEndpoint(url);
+      if (!endpoint) return unknown('OneDriveのファイルパスを特定できません');
+      const {code, data, error} = await getJson(
+        `https://graph.microsoft.com/v1.0${endpoint}?$select=id,name`,
+        {Authorization: `Bearer ${token}`}
+      );
+      if (data?.id && data?.name) {
+        const detail = url.hostname === '1drv.ms' ? data.name : `${data.name}（ファイルパスを確認）`;
+        return {status: 'found', detail};
+      }
+      if (code === 410) return {status: 'missing', detail: 'Microsoft Graphが削除済みと応答（HTTP 410）'};
+      if (code === 401) {
+        const detail = [error?.code, error?.message]
+          .filter(value => typeof value === 'string' && value.trim())
+          .map(value => value.replaceAll(token, '[トークン非表示]').trim().slice(0, 500))
+          .join(' / ');
+        return {
+          ...unknown(detail ? `Microsoft Graph HTTP 401 — ${detail}` : 'Microsoft Graph HTTP 401（エラー詳細なし）'),
+          authenticationFailed: true
+        };
+      }
+      if (code === 403) return unknown('OneDriveのアクセス権を確認（HTTP 403）');
+      if (code === 404) return unknown('現在のアカウントで取得できません（HTTP 404）');
+      return unknown(`OneDriveから確認結果を取得できません（HTTP ${code}）`);
+    }
+
+    async function checkLink(rawUrl, token, trees) {
+      try {
+        const url = new URL(rawUrl);
+        if (url.protocol !== 'https:' || url.port || url.username || url.password) {
+          return unknown('対応するHTTPSリンクを指定してください');
+        }
+        if (url.hostname === 'github.com') return await checkGitHub(url, trees);
+        if (url.hostname === '1drv.ms' || url.hostname === 'onedrive.live.com') {
+          return await checkOneDrive(url, token);
+        }
+        return unknown('対象サービスはOneDriveとGitHubです');
+      } catch {
+        return unknown('URLまたは通信エラー');
+      }
+    }
+
+    function appendResult(link, result) {
+      const row = resultRows.insertRow();
+      row.insertCell().textContent = `E${link.row}`;
+      const status = row.insertCell();
+      status.textContent = labels[result.status];
+      status.dataset.status = result.status;
+      row.insertCell().textContent = result.detail;
+      row.insertCell().textContent = link.url;
+    }
+
+    function isOneDriveLink({url}) {
+      return /^https:\/\/(?:1drv\.ms|onedrive\.live\.com)(?:[/?#]|$)/i.test(url);
+    }
+
+    startButton.addEventListener('click', async () => {
+      startButton.disabled = true;
+      const token = tokenInput.value.trim();
+      tokenInput.value = '';
+      resultRows.replaceChildren();
+      results.hidden = true;
+      progress.textContent = 'E列を読み込み中…';
+      try {
+        const links = await getLinks();
+        const counts = {found: 0, missing: 0, unknown: 0};
+        const trees = new Map();
+        const checked = new Map();
+        let authenticationFailure;
+        const firstOneDrive = token && links.find(isOneDriveLink);
+        if (firstOneDrive) {
+          progress.textContent = 'OneDriveの最初のリンクを確認中…';
+          const answer = await checkLink(firstOneDrive.url, token, trees);
+          checked.set(firstOneDrive.url, answer);
+          if (answer.authenticationFailed) authenticationFailure = answer;
+        }
+        results.hidden = links.length === 0;
+        for (let index = 0; index < links.length; index += 4) {
+          const batch = links.slice(index, index + 4);
+          progress.textContent = `${index} / ${links.length} 件を確認済み`;
+          const answers = await Promise.all(batch.map(link => {
+            const {url} = link;
+            if (authenticationFailure && isOneDriveLink(link) && url !== firstOneDrive.url) {
+              return unknown(`E${firstOneDrive.row}で認証に失敗したため照会を省略`);
+            }
+            if (!checked.has(url)) checked.set(url, checkLink(url, token, trees));
+            return checked.get(url);
+          }));
+          answers.forEach((answer, position) => {
+            counts[answer.status]++;
+            appendResult(batch[position], answer);
+          });
+        }
+        progress.textContent = links.length
+          ? Object.entries(counts).map(([status, count]) => `${labels[status]} ${count}件`).join(' ／ ')
+          : 'E列にリンクがありません。';
+        if (authenticationFailure) {
+          progress.textContent += `。E${firstOneDrive.row}でOneDriveの認証に失敗しました。詳細はその行に表示しています。`;
+        }
+      } catch (error) {
+        progress.textContent = `E列を読み込めません。 ${error.message ?? ''}`;
+      } finally {
+        startButton.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
